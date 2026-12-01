@@ -4,12 +4,17 @@ from typing import Any
 import asyncio
 import json
 
-from quart import request
-
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
+
+try:
+    from astrbot.api.web import request as plugin_request
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.api.web":
+        raise
+    plugin_request = None
 
 try:
     from .oauth_plug_openai_codex.provider_lifecycle import (
@@ -43,6 +48,21 @@ except ImportError:
         get_service,
         set_service,
     )
+
+
+async def _read_panel_json() -> dict[str, Any]:
+    if plugin_request is not None:
+        media_type = (plugin_request.content_type or "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json" and not (
+            media_type.startswith("application/") and media_type.endswith("+json")
+        ):
+            return {}
+        data = await plugin_request.json()
+    else:
+        from quart import request as quart_request
+
+        data = await quart_request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
 
 
 class OAuthPlugOpenAICodexPlugin(Star):
@@ -305,7 +325,7 @@ class OAuthPlugOpenAICodexPlugin(Star):
         }
 
     async def api_complete(self) -> dict[str, Any]:
-        data = await request.get_json(silent=True) or {}
+        data = await _read_panel_json()
         auth_input = str(data.get("input") or self.service.get_authorization_input()).strip()
         if not auth_input:
             return {
@@ -346,7 +366,7 @@ class OAuthPlugOpenAICodexPlugin(Star):
         }
 
     async def api_test(self) -> dict[str, Any]:
-        data = await request.get_json(silent=True) or {}
+        data = await _read_panel_json()
         model = str(data.get("model") or "").strip() or None
         try:
             result = await self.service.test_connection(model)

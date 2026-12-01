@@ -10,7 +10,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_beta_native_panel_refresh_binding_and_disconnect():
+async def test_native_panel_refresh_binding_and_disconnect():
     pytest.importorskip("astrbot.api.web")
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
@@ -116,7 +116,7 @@ async def test_official_provider_schema_and_raw_model_catalog():
 
     register_provider_adapter()
     try:
-        templates = service.get_provider_schema()["provider"]["config_template"]
+        templates = service.get_provider_schema()["config_schema"]["provider"]["config_template"]
         assert any(template.get("type") == PROVIDER_TYPE for template in templates.values())
         with patch.object(ProviderOAuthPlugOpenAICodex, "_open_oauth_http_client", open_client):
             result = await service.list_provider_source_models("fixture-source")
@@ -127,3 +127,28 @@ async def test_official_provider_schema_and_raw_model_catalog():
         assert requests[0].headers["Authorization"] == "Bearer fixture-access"
     finally:
         unregister_provider_adapter()
+
+
+@pytest.mark.asyncio
+async def test_stable_quart_panel_reads_object_json_only():
+    if not importlib.util.find_spec("astrbot.dashboard"):
+        pytest.skip("Requires official AstrBot host")
+    from quart import Quart
+
+    from main import OAuthPlugOpenAICodexPlugin
+
+    app = Quart(__name__)
+    plugin = OAuthPlugOpenAICodexPlugin(SimpleNamespace(), {})
+    plugin.service.test_connection = AsyncMock(return_value={"model": "gpt-6.2-sol", "latency_ms": 7})
+    app.add_url_rule("/test", "test", plugin.api_test, methods=["POST"])
+    try:
+        with patch("main.plugin_request", None):
+            response = await app.test_client().post("/test", json={"model": "gpt-6.2-sol"})
+            assert (await response.get_json())["status"] == "ok"
+            plugin.service.test_connection.assert_awaited_once_with("gpt-6.2-sol")
+
+            response = await app.test_client().post("/test", json=["not an object"])
+            assert (await response.get_json())["status"] == "ok"
+            assert plugin.service.test_connection.await_args.args == (None,)
+    finally:
+        await plugin.terminate()
