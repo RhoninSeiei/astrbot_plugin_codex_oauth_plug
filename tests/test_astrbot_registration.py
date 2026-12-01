@@ -201,6 +201,9 @@ class AstrBotRegistrationTests(unittest.TestCase):
                     "*.pyc",
                     ".pytest_cache",
                     ".ruff_cache",
+                    ".ci",
+                    ".ci-data",
+                    "dist",
                 ),
             )
             script = (

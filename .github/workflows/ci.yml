@@ -16,9 +16,17 @@ concurrency:
 
 jobs:
   official-astrbot:
-    name: AstrBot 4.29.4 / Python 3.12
+    name: AstrBot ${{ matrix.host.version }} / Python 3.12
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        host:
+          - version: '4.29.4'
+            ref: 61335414433db721b3f7ecc93f90deafe0a59d78
+          - version: '4.30.0-beta.2'
+            ref: 6ee16ac19fdf3f181ac1a0ec83416108f1b74d81
     env:
       ASTRBOT_ROOT: ${{ github.workspace }}/.ci-data
       PYTHONDONTWRITEBYTECODE: '1'
@@ -28,11 +36,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Checkout official AstrBot 4.29.4
+      - name: Checkout official AstrBot ${{ matrix.host.version }}
         uses: actions/checkout@v7
         with:
           repository: AstrBotDevs/AstrBot
-          ref: 61335414433db721b3f7ecc93f90deafe0a59d78
+          ref: ${{ matrix.host.ref }}
           path: .ci/astrbot
           persist-credentials: false
       - name: Set up Python
@@ -50,12 +58,14 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/.ci/astrbot
           OFFICIAL_ASTRBOT_ROOT: ${{ github.workspace }}/.ci/astrbot
+          OFFICIAL_ASTRBOT_VERSION: ${{ matrix.host.version }}
+          OFFICIAL_ASTRBOT_SHA: ${{ matrix.host.ref }}
         run: .ci/astrbot/.venv/bin/python .github/scripts/test_official.py
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: official-astrbot-test-results
+          name: official-astrbot-${{ matrix.host.version }}-test-results
           path: test-results.xml
           if-no-files-found: ignore
 
