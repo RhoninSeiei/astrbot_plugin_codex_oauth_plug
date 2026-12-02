@@ -29,10 +29,10 @@ jobs:
           - label: '4.30.0-beta.2'
             version: '4.30.0-beta.2'
             ref: 6ee16ac19fdf3f181ac1a0ec83416108f1b74d81
-          # Official release PR #11564. Replace with the official tag commit after publication.
-          - label: '4.30.0-rc-pr11564'
+          # Official v4.30.0 release tag.
+          - label: '4.30.0'
             version: '4.30.0'
-            ref: 9894daa1d93ad7a0a25dd44b5771ab4fb810933c
+            ref: b6dfe22bc16042b224f9ca7ea953f822ac949340
     env:
       ASTRBOT_ROOT: ${{ github.workspace }}/.ci-data
       PYTHONDONTWRITEBYTECODE: '1'
