@@ -36,7 +36,7 @@ def main(tag: str) -> None:
     section = re.search(rf"^## {re.escape(tag)}[^\n]*\n(.*?)(?=^## |\Z)", changelog, re.MULTILINE | re.DOTALL)
     if not section:
         raise ValueError("Release notes are missing from CHANGELOG.md")
-    notes = f"{section[1].strip()}\n\n安装包：`{archive.name}`。下载后可用 `sha256sum -c SHA256SUMS` 校验。\n\n基于官方 AstrBot 4.29.4 的自动测试通过后发布；宿主前置压缩及旧版本统计能力边界见 README 与 docs/API.md。\n"
+    notes = f"{section[1].strip()}\n\n安装包：`{archive.name}`。下载后可用 `sha256sum -c SHA256SUMS` 校验。\n\n通过官方 AstrBot 版本矩阵的自动测试后发布。宿主前置压缩及旧版本统计能力边界见 README 与 docs/API.md。\n"
     (output / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
     print(f"{archive.name}: {len(files)} files; SHA256 {checksum}")
 
