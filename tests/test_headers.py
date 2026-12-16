@@ -12,14 +12,24 @@ def _encode_test_jwt(claims):
 
 
 class CodexBackendHeaderTests(unittest.TestCase):
-    def _build_headers(self, claims, custom_headers=None):
+    def _build_headers(self, claims, custom_headers=None, *, session_id=None):
         from oauth_plug_openai_codex.headers import build_codex_backend_headers
 
         return build_codex_backend_headers(
             _encode_test_jwt(claims),
             "account-id",
             custom_headers=custom_headers,
+            session_id=session_id,
         )
+
+    def test_custom_session_header_takes_precedence_case_insensitively(self):
+        headers = self._build_headers(
+            {}, {"Session-Id": "custom-session"}, session_id="generated-session"
+        )
+        session_values = [
+            value for key, value in headers.items() if key.lower() == "session-id"
+        ]
+        self.assertEqual(session_values, ["custom-session"])
 
     def test_nested_data_residency_is_forwarded(self):
         headers = self._build_headers(

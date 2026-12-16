@@ -1,7 +1,9 @@
 # Adapted from AstrBot's production OAuth stream regression suite.
 import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import oauth_plug_openai_codex.provider as oauth_source
@@ -35,6 +37,62 @@ class _FakeTools:
     def get_func_desc_openai_style(self, omit_empty_parameter_field=False):
         assert omit_empty_parameter_field is False
         return self.schemas
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_session_header_survives_auth_retry_and_varies_by_conversation(
+    monkeypatch, stream
+):
+    provider = _make_provider({"max_context_tokens": 100_000})
+    received = []
+
+    def respond(request):
+        assert request.url.path.endswith("/responses")
+        received.append(request.headers.get("session-id"))
+        if len(received) == 1:
+            return httpx.Response(401, json={"error": "expired"})
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=(
+                'data: {"type":"response.completed","response":'
+                '{"output_text":"ok","status":"completed"}}\n\n'
+            ),
+        )
+
+    @asynccontextmanager
+    async def open_client(**_kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(provider, "_open_oauth_http_client", open_client)
+    monkeypatch.setattr(provider, "_ensure_fresh_oauth_token", AsyncMock())
+    refresh = AsyncMock(return_value=True)
+    monkeypatch.setattr(provider, "_refresh_after_auth_failure", refresh)
+    try:
+        for conversation_id in (
+            "conversation-a", "conversation-b", "conversation-a", None
+        ):
+            if stream:
+                async for _ in provider._query_stream(
+                    {"messages": []}, None, conversation_id=conversation_id
+                ):
+                    pass
+            else:
+                await provider._query(
+                    {"messages": []}, None, conversation_id=conversation_id
+                )
+    finally:
+        await provider.terminate()
+
+    assert len(received) == 5, received
+    first, retried, second, repeated, missing = received
+    assert first and "conversation-a" not in first
+    assert first == retried == repeated
+    assert second and second != first
+    assert missing is None
+    refresh.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -73,7 +131,7 @@ async def test_citations_preserve_message_text_without_top_level_output_text():
 async def test_stream_delivers_citations_as_visible_delta_once():
     provider = _make_provider()
 
-    async def events(_params):
+    async def events(_params, cache_session_id=None):
         yield {"type": "response.output_text.delta", "delta": "Actual answer"}
         yield {
             "type": "response.completed",
@@ -286,7 +344,7 @@ async def test_stream_emits_incremental_text_reasoning_tool_args_and_complete_fi
         },
     ]
 
-    async def fake_events(_payload):
+    async def fake_events(_payload, cache_session_id=None):
         for event in events:
             yield event
 
@@ -354,7 +412,7 @@ async def test_stream_closes_backend_iterator_when_consumer_cancels():
     provider._record_provider_stat = AsyncMock()
     closed = asyncio.Event()
 
-    async def fake_events(_payload):
+    async def fake_events(_payload, cache_session_id=None):
         try:
             yield {"type": "response.output_text.delta", "delta": "first"}
             await asyncio.Event().wait()
@@ -470,7 +528,7 @@ async def test_query_merges_function_and_custom_tools_and_forwards_tool_choice()
         }
     )
 
-    async def fake_request(payload):
+    async def fake_request(payload, cache_session_id=None):
         captured.append(payload)
         return {"id": "resp", "output_text": "ok"}
 
@@ -606,7 +664,7 @@ async def test_native_web_search_configuration(mode, external_access):
         }
     )
 
-    async def fake_request(payload):
+    async def fake_request(payload, cache_session_id=None):
         captured.append(payload)
         return {"id": "resp", "output_text": "ok"}
 
@@ -636,7 +694,7 @@ async def test_disabled_web_search_does_not_add_tool():
     captured = []
     provider = _make_provider({"oauth_web_search": "disabled"})
 
-    async def fake_request(payload):
+    async def fake_request(payload, cache_session_id=None):
         captured.append(payload)
         return {"id": "resp", "output_text": "ok"}
 
@@ -739,7 +797,7 @@ async def test_concurrent_request_search_modes_are_isolated():
     provider = _make_provider({"oauth_web_search": "cached"})
     requested: dict[str, dict] = {}
 
-    async def fake_request_backend(payload):
+    async def fake_request_backend(payload, cache_session_id=None):
         assert provider.provider_config["oauth_web_search"] == "cached"
         mode = "disabled" if "tools" not in payload else "live"
         requested[mode] = payload

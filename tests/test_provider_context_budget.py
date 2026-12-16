@@ -14,7 +14,7 @@ async def test_protected_oversize_input_never_reaches_transport(stream):
     provider.get_model_context_metadata = AsyncMock(return_value={"context_window": 1024})
     provider._request_backend = AsyncMock()
     entered = []
-    async def events(params):
+    async def events(params, cache_session_id=None):
         entered.append(params)
         yield {}
     provider._stream_backend_events = events

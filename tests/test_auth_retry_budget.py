@@ -59,7 +59,7 @@ class AuthRetryBudgetTests(unittest.IsolatedAsyncioTestCase):
         original_version = provider._oauth_shared_state.version
         calls = 0
 
-        async def request(payload):
+        async def request(payload, cache_session_id=None):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -129,7 +129,7 @@ class AuthRetryBudgetTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(both_recovering.wait(), timeout=2)
             return True
 
-        async def request(payload):
+        async def request(payload, cache_session_id=None):
             return responses[payload["model"]].popleft()
 
         provider._request_backend_once = request

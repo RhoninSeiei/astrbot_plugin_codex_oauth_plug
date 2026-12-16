@@ -213,7 +213,7 @@ class ProviderImageGenerationTests(unittest.TestCase):
         calls = []
         retries = []
 
-        async def fake_request_backend(payload):
+        async def fake_request_backend(payload, cache_session_id=None):
             calls.append(payload)
             return {"id": "resp_test", "output_text": "ok", "output": []}
 
@@ -298,7 +298,7 @@ class ProviderImageGenerationTests(unittest.TestCase):
         provider = self._make_provider("/tmp")
         requested_headers = []
         requested_timeouts = []
-        provider._build_backend_headers = lambda: {"X-Shared-Headers": "yes"}
+        provider._build_backend_headers = lambda cache_session_id=None: {"X-Shared-Headers": "yes"}
 
         class FakePostResponse:
             status_code = 200
@@ -579,7 +579,7 @@ class ProviderImageGenerationTests(unittest.TestCase):
     def test_query_stream_yields_delta_then_final_response(self):
         provider = self._make_provider("/tmp")
 
-        async def fake_events(_params):
+        async def fake_events(_params, cache_session_id=None):
             yield {"type": "response.output_text.delta", "delta": "hel"}
             yield {"type": "response.output_text.delta", "delta": "lo"}
             yield {
@@ -612,7 +612,7 @@ class ProviderImageGenerationTests(unittest.TestCase):
         provider.provider_config["oauth_web_search"] = "disabled"
         requested = []
 
-        async def fake_request_backend(params):
+        async def fake_request_backend(params, cache_session_id=None):
             requested.append(params)
             return {"id": "resp_text", "output_text": "answer", "output": []}
 
@@ -638,7 +638,7 @@ class ProviderImageGenerationTests(unittest.TestCase):
         provider.provider_config["oauth_web_search"] = "disabled"
         requested = []
 
-        async def fake_events(params):
+        async def fake_events(params, cache_session_id=None):
             requested.append(params)
             yield {"type": "response.output_text.delta", "delta": "streamed"}
             yield {

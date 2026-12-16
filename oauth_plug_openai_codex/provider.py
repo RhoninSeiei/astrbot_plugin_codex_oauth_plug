@@ -45,7 +45,7 @@ from .provider_runtime_compat import (
 )
 
 from .context_budget import resolve_context_budget, trim_context_to_budget
-from .headers import build_codex_backend_headers
+from .headers import build_codex_backend_headers, codex_cache_session_id
 from .image_media import decode_result, reference_image_url
 from .rejected_tools import apply_tool_rejections, parse_tool_arguments, rejected_tool_call
 from .service import OAUTH_PLACEHOLDER_KEY, get_service
@@ -486,11 +486,15 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         budget.available = False
         return True
 
-    def _build_backend_headers(self) -> dict[str, str]:
-        headers, _version = self._build_backend_headers_with_version()
+    def _build_backend_headers(
+        self, cache_session_id: str | None = None
+    ) -> dict[str, str]:
+        headers, _version = self._build_backend_headers_with_version(cache_session_id)
         return headers
 
-    def _build_backend_headers_with_version(self) -> tuple[dict[str, str], int]:
+    def _build_backend_headers_with_version(
+        self, cache_session_id: str | None = None
+    ) -> tuple[dict[str, str], int]:
         self._sync_oauth_credentials_from_shared()
         attempted_version, credentials = self._oauth_shared_state.versioned_snapshot()
         self.provider_config.update(credentials)
@@ -510,15 +514,17 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
             access_token,
             account_id,
             custom_headers=custom_headers if isinstance(custom_headers, dict) else None,
+            session_id=cache_session_id,
         )
         return headers, attempted_version
 
     async def _request_backend_once(
         self,
         payload: dict[str, Any],
+        cache_session_id: str | None = None,
     ) -> tuple[int, str, int]:
         self._sync_oauth_credentials_from_shared()
-        headers = self._build_backend_headers()
+        headers = self._build_backend_headers(cache_session_id)
         attempted_version = self._oauth_shared_state.version
 
         async with self._open_oauth_http_client(follow_redirects=True) as client:
@@ -531,11 +537,17 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         text = raw_text.decode("utf-8", errors="replace")
         return response.status_code, text, attempted_version
 
-    async def _request_backend(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _request_backend(
+        self,
+        payload: dict[str, Any],
+        cache_session_id: str | None = None,
+    ) -> dict[str, Any]:
         if getattr(self, "_oauth_media_closed", False):
             raise RuntimeError("OAuth provider is closed")
         await self._ensure_fresh_oauth_token()
-        status_code, text, attempted_version = await self._request_backend_once(payload)
+        status_code, text, attempted_version = await self._request_backend_once(
+            payload, cache_session_id
+        )
 
         if status_code == 403 or (status_code == 401 and self._consume_401_retry()):
             auth_error = self._http_response_error(status_code, text)
@@ -549,7 +561,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                     status_code,
                     text,
                     _attempted_version,
-                ) = await self._request_backend_once(payload)
+                ) = await self._request_backend_once(payload, cache_session_id)
 
         if status_code < 200 or status_code >= 300:
             raise self._http_response_error(status_code, text)
@@ -587,6 +599,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
     async def _stream_backend_events(
         self,
         payload: dict[str, Any],
+        cache_session_id: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield decoded SSE events and refresh OAuth only before any output."""
         if getattr(self, "_oauth_media_closed", False):
@@ -594,7 +607,9 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         await self._ensure_fresh_oauth_token()
         auth_retry_available = True
         while True:
-            headers, attempted_version = self._build_backend_headers_with_version()
+            headers, attempted_version = self._build_backend_headers_with_version(
+                cache_session_id
+            )
             retry_after_auth = False
             async with self._open_oauth_stream_client() as client:
                 async with client.stream(
@@ -2025,6 +2040,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
     ) -> LLMResponse:
         if retry_rate_limits is None:
             retry_rate_limits = payloads.get("_oauth_retry_rate_limits")
+        cache_session_id = codex_cache_session_id(conversation_id)
         params = self._build_responses_params(
             payloads,
             tools,
@@ -2039,7 +2055,9 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         try:
             response = await retry_provider_request(
                 "OpenAI OAuth",
-                lambda: self._request_backend(params),
+                lambda: self._request_backend(
+                    params, cache_session_id=cache_session_id
+                ),
                 retry_rate_limits=retry_rate_limits,
                 max_attempts=request_max_retries,
             )
@@ -2073,6 +2091,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         **_extra: Any,
     ) -> AsyncGenerator[LLMResponse, None]:
         del request_max_retries, retry_rate_limits
+        cache_session_id = codex_cache_session_id(conversation_id)
         params = self._build_responses_params(
             payloads,
             tools,
@@ -2085,7 +2104,9 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         output_items: dict[str, dict[str, Any]] = {}
         completed_response: dict[str, Any] | None = None
 
-        async with aclosing(self._stream_backend_events(params)) as event_stream:
+        async with aclosing(
+            self._stream_backend_events(params, cache_session_id=cache_session_id)
+        ) as event_stream:
             async for event in event_stream:
                 chunk, completed = self._apply_stream_event(
                     event,

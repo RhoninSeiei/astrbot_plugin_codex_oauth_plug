@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from typing import Any
 
 from .oauth import decode_jwt_claims
 
 CODEX_CLIENT_VERSION = "0.171.0"
 OPENAI_AUTH_CLAIM_PATH = "https://api.openai.com/auth"
+
+
+def codex_cache_session_id(conversation_id: str | None) -> str | None:
+    if not conversation_id:
+        return None
+    digest = sha256(conversation_id.encode("utf-8")).hexdigest()
+    return f"astrbot-{digest}"
 
 
 def _extract_residency(access_token: str) -> str:
@@ -31,6 +39,7 @@ def build_codex_backend_headers(
     account_id: str,
     *,
     custom_headers: dict[str, Any] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -48,4 +57,6 @@ def build_codex_backend_headers(
     if isinstance(custom_headers, dict):
         for key, value in custom_headers.items():
             headers[str(key)] = str(value)
+    if session_id and not any(key.lower() == "session-id" for key in headers):
+        headers["session-id"] = session_id
     return headers

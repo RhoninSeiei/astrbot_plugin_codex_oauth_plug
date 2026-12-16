@@ -124,7 +124,7 @@ class RejectedCompletionIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_finalization_keeps_rejection_separate(self):
         provider = self.provider()
 
-        async def events(_params):
+        async def events(_params, cache_session_id=None):
             yield {"type": "response.output_text.delta", "delta": "Preserved text"}
             yield {"type": "response.completed", "response": _raw_completion('{"secret":"PRIVATE_VALUE', mixed=True)}
 

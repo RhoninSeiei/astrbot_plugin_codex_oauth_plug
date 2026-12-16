@@ -46,7 +46,7 @@ class SseMalformedLineCountingTests(unittest.TestCase):
         provider = provider_helpers.ProviderImageGenerationTests()._make_provider(
             "unused"
         )
-        provider._build_backend_headers = lambda: {"X-Test": "yes"}
+        provider._build_backend_headers = lambda cache_session_id=None: {"X-Test": "yes"}
         with patch(
             "oauth_plug_openai_codex.provider.httpx.AsyncClient",
             _fake_client_class(lines),
