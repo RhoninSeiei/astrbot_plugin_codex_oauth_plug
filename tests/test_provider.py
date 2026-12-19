@@ -300,12 +300,6 @@ class ProviderImageGenerationTests(unittest.TestCase):
         requested_timeouts = []
         provider._build_backend_headers = lambda: {"X-Shared-Headers": "yes"}
 
-        class FakePostResponse:
-            status_code = 200
-
-            async def aread(self):
-                return b'data: {"type":"response.completed","response":{}}'
-
         class FakeStreamResponse:
             status_code = 200
 
@@ -315,8 +309,8 @@ class ProviderImageGenerationTests(unittest.TestCase):
             async def __aexit__(self, exc_type, exc, tb):
                 return False
 
-            async def aiter_lines(self):
-                yield 'data: {"type":"response.completed","response":{}}'
+            async def aiter_bytes(self):
+                yield b'data: {"type":"response.completed","response":{}}'
 
         class FakeClient:
             def __init__(self, *args, **kwargs):
@@ -327,10 +321,6 @@ class ProviderImageGenerationTests(unittest.TestCase):
 
             async def __aexit__(self, exc_type, exc, tb):
                 return False
-
-            async def post(self, *args, **kwargs):
-                requested_headers.append(kwargs["headers"])
-                return FakePostResponse()
 
             def stream(self, *args, **kwargs):
                 requested_headers.append(kwargs["headers"])
@@ -944,6 +934,10 @@ class ProviderImageGenerationTests(unittest.TestCase):
                     raise AssertionError(
                         "image generation should not read the full SSE body"
                     )
+
+                async def aiter_bytes(self):
+                    async for line in self.aiter_lines():
+                        yield (line + "\n").encode()
 
                 async def aiter_lines(self):
                     yield "event: response.output_item.done"

@@ -84,7 +84,7 @@ def reference_image_url(value: str, *, gif_input_mode: str = "reject") -> str:
     value = str(value or "").strip()
     if not value:
         raise ValueError("参考图不能为空。")
-    lower = value.lower()
+    lower = value[:11].lower()
     if lower.startswith(("http://", "https://")):
         if urlsplit(value).path.lower().endswith(".gif"):
             raise ValueError("远程 GIF 请先保存为本地文件，以便检查动画帧。")
@@ -106,7 +106,8 @@ def reference_image_url(value: str, *, gif_input_mode: str = "reject") -> str:
             raise ValueError("参考图文件不存在。")
         if path.stat().st_size > MAX_REFERENCE_BYTES:
             raise ValueError("参考图超过大小限制。")
-        data = path.read_bytes()
+        with path.open("rb") as source:
+            data = source.read(MAX_REFERENCE_BYTES + 1)
         mime = mimetypes.guess_type(path.name)[0] or "image/png"
     if len(data) > MAX_REFERENCE_BYTES:
         raise ValueError("参考图超过大小限制。")
@@ -116,6 +117,8 @@ def reference_image_url(value: str, *, gif_input_mode: str = "reject") -> str:
         if frames > 1 and gif_input_mode != "first_frame":
             raise ValueError("暂不支持动画 GIF 编辑；可显式使用 gif_input_mode=first_frame 编辑首帧。")
         _, png = inspect_gif(data, first_frame=True)
+        if png is None or len(png) > MAX_REFERENCE_BYTES:
+            raise ValueError("参考图首帧超过大小限制。")
         data, mime = png, "image/png"
     elif lower.startswith("data:image/"):
         return value

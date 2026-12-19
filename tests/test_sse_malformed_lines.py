@@ -19,9 +19,9 @@ class _FakeStreamResponse:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    async def aiter_lines(self):
+    async def aiter_bytes(self):
         for line in self._lines:
-            yield line
+            yield (line + "\n").encode()
 
 
 def _fake_client_class(lines):

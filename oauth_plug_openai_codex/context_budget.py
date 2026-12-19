@@ -11,6 +11,7 @@ import math
 import os
 import tempfile
 import threading
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,14 +19,23 @@ from typing import Any
 
 _TOKENIZER_CACHE_KEY = "fb374d419588a4632f3f557e76b4b70aebbca790"
 _TOKENIZER_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
-_TOKENIZERS: dict[tuple[str, int, int], Any] = {}
+_TOKENIZER_MAX_BYTES = 8 * 1024 * 1024
+
+
+@dataclass
+class _TokenizerEntry:
+    key: tuple[str, int, int, str]
+    encoding: Any
+
+
+_tokenizer_cache: _TokenizerEntry | None = None
 _TOKENIZER_LOCK = threading.Lock()
 _active_tokenizer: ContextVar[Any] = ContextVar(
     "codex_oauth_plugin_context_tokenizer", default=None
 )
 
 
-def _load_offline_tokenizer(path: Path, key: tuple[str, int, int]) -> Any:
+def _load_offline_tokenizer(path: Path, key: tuple[str, int, int, str]) -> _TokenizerEntry:
     """Load the optional approximation once, only from a verified local asset.
 
     Args:
@@ -33,15 +43,22 @@ def _load_offline_tokenizer(path: Path, key: tuple[str, int, int]) -> Any:
         key: Path and file identity used to coalesce concurrent initialization.
 
     Returns:
-        The optional encoding, or None for missing/corrupt/unsupported assets.
+        One cache entry, with no encoding for missing or corrupt assets.
     """
+    global _tokenizer_cache
     with _TOKENIZER_LOCK:
-        if key in _TOKENIZERS:
-            return _TOKENIZERS[key]
+        cached = _tokenizer_cache
+        if cached is not None and cached.key == key:
+            return cached
         encoding = None
         try:
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() == _TOKENIZER_SHA256:
+            data = path.read_bytes() if key[2] <= _TOKENIZER_MAX_BYTES else b""
+            if data and hashlib.sha256(data).hexdigest() == _TOKENIZER_SHA256:
+                # A touched or relocated asset with identical verified bytes can
+                # keep its encoding without building a second rank table.
+                if cached is not None and cached.key[3] == key[3] and cached.encoding is not None:
+                    cached.key = key
+                    return cached
                 import tiktoken
 
                 # Static o200k_base pattern and special IDs from tiktoken's
@@ -71,8 +88,15 @@ def _load_offline_tokenizer(path: Path, key: tuple[str, int, int]) -> Any:
                 )
         except (ImportError, OSError, ValueError):
             pass
-        _TOKENIZERS[key] = encoding
-        return encoding
+        _tokenizer_cache = _TokenizerEntry(key, encoding)
+        return _tokenizer_cache
+
+
+def release_tokenizer() -> None:
+    """Drop the offline cache after the last owning plugin has shut down."""
+    global _tokenizer_cache
+    with _TOKENIZER_LOCK:
+        _tokenizer_cache = None
 
 
 class ContextBudgetExceeded(ValueError):
@@ -136,19 +160,19 @@ async def resolve_context_budget(
             "DATA_GYM_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache")
         ),
     )
-    encoding = None
+    entry = None
     if cache_dir:
         path = Path(cache_dir) / _TOKENIZER_CACHE_KEY
         try:
             stat = path.stat()
-            key = (str(path), stat.st_mtime_ns, stat.st_size)
-            if key in _TOKENIZERS:
-                encoding = _TOKENIZERS[key]
-            else:
-                encoding = await asyncio.to_thread(_load_offline_tokenizer, path, key)
+            key = (str(path), stat.st_mtime_ns, stat.st_size, _TOKENIZER_SHA256)
+            entry = _tokenizer_cache
+            if entry is None or entry.key != key:
+                entry = await asyncio.to_thread(_load_offline_tokenizer, path, key)
         except OSError:
-            pass
-    _active_tokenizer.set(encoding)
+            entry = None
+    # Copied task contexts must not keep retired encoding tables alive.
+    _active_tokenizer.set(weakref.ref(entry) if entry is not None else None)
 
     metadata = {}
     query = getattr(provider, "get_model_context_metadata", None)
@@ -216,9 +240,10 @@ def estimate_text_tokens(text: str) -> int:
     Returns:
         Approximate input tokens, never reported backend usage or an exact GPT-6 count.
     """
-    encoding = _active_tokenizer.get()
-    if encoding is not None:
-        return len(encoding.encode(text, disallowed_special=()))
+    ref = _active_tokenizer.get()
+    entry = ref() if ref is not None else None
+    if entry is not None and entry.encoding is not None:
+        return len(entry.encoding.encode(text, disallowed_special=()))
     if not text:
         return 0
     ascii_count = sum(ord(char) < 128 for char in text)
@@ -266,20 +291,28 @@ def estimate_context_tokens(params: Any) -> int:
     return len(str(params)) + 1
 
 
-def _tool_pair_ids(items: list[Any]) -> tuple[set[str], set[str]] | None:
-    calls: set[str] = set()
-    results: set[str] = set()
-    for item in items:
+def _tool_boundaries(items: list[Any]) -> dict[str, int]:
+    """Return the last occurrence of each ID, pinning unmatched pairs to the end."""
+    last = {}
+    calls = set()
+    results = set()
+    for index, item in enumerate(items):
         if not isinstance(item, dict):
             continue
         kind = item.get("type")
-        if not isinstance(kind, str) or kind not in {"function_call", "function_call_output"}:
+        if kind not in ("function_call", "function_call_output"):
             continue
         call_id = item.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip():
-            return None
+            raise ContextBudgetExceeded("OAuth context budget exceeded by protected input.")
         (calls if kind == "function_call" else results).add(call_id)
-    return calls, results
+        last[call_id] = max(index, last.get(call_id, -1))
+        if item.get("role") in ("system", "developer"):
+            # Protected items always remain on the retained side of a cut.
+            last[call_id] = len(items)
+    for call_id in calls ^ results:
+        last[call_id] = len(items)
+    return last
 
 
 def trim_context_to_budget(
@@ -297,41 +330,33 @@ def trim_context_to_budget(
     Raises:
         ContextBudgetExceeded: If system, schemas or the latest turn cannot fit.
     """
-    result = copy.deepcopy(params)
-    if estimate_context_tokens(result) <= budget.input_budget:
-        return result
-    items = result.get("input")
+    items = params.get("input")
     if not isinstance(items, list):
+        if estimate_context_tokens(params) <= budget.input_budget:
+            return copy.deepcopy(params)
         raise ContextBudgetExceeded("OAuth context budget exceeded by protected input.")
-    # A user turn includes all following assistant calls and their tool results.
-    boundaries = [
-        index
-        for index, item in enumerate(items)
-        if isinstance(item, dict) and item.get("role") == "user"
-    ]
-    if not boundaries:
-        raise ContextBudgetExceeded("OAuth context budget exceeded by protected input.")
-    for boundary in boundaries[1:]:
-        removed = items[:boundary]
-        kept = items[boundary:]
-        # Preserve system/developer instructions even if embedded in input.
-        protected = [
-            item
-            for item in removed
-            if isinstance(item, dict) and item.get("role") in {"system", "developer"}
-        ]
-        removed = [item for item in removed if item not in protected]
-        removed_pairs = _tool_pair_ids(removed)
-        kept_pairs = _tool_pair_ids([*protected, *kept])
-        if removed_pairs is None or kept_pairs is None:
+
+    # List elements contribute independently. Charge the envelope once and
+    # subtract one item at a time without rebuilding or serializing each suffix.
+    costs = [estimate_context_tokens(item) + 1 for item in items]
+    total = estimate_context_tokens({**params, "input": []}) + sum(costs)
+    if total <= budget.input_budget:
+        return copy.deepcopy(params)
+
+    last = _tool_boundaries(items)
+    protected = []
+    seen_user = False
+    blocked_through = -1
+    for index, item in enumerate(items):
+        role = item.get("role") if isinstance(item, dict) else None
+        if role == "user":
+            if seen_user and total <= budget.input_budget and index > blocked_through:
+                return copy.deepcopy({**params, "input": protected + items[index:]})
+            seen_user = True
+        if role in ("system", "developer"):
+            protected.append(item)
             continue
-        removed_calls, removed_results = removed_pairs
-        kept_calls, kept_results = kept_pairs
-        if (removed_calls | removed_results) & (kept_calls | kept_results):
-            continue
-        if removed_calls != removed_results:
-            continue
-        result["input"] = [*protected, *kept]
-        if estimate_context_tokens(result) <= budget.input_budget:
-            return result
+        if isinstance(item, dict) and item.get("type") in ("function_call", "function_call_output"):
+            blocked_through = max(blocked_through, last[item["call_id"]])
+        total -= costs[index]
     raise ContextBudgetExceeded("OAuth context budget exceeded by protected input.")

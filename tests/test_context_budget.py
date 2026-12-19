@@ -126,6 +126,7 @@ class ContextBudgetResolutionTests(unittest.IsolatedAsyncioTestCase):
         previous = budget_module._active_tokenizer.get()
         try:
             with (
+                patch.object(budget_module, "_tokenizer_cache", None),
                 patch.dict("os.environ", {"TIKTOKEN_CACHE_DIR": "/verified-offline-fixture"}),
                 patch.dict("sys.modules", {"tiktoken": fake}),
                 patch.object(budget_module, "_TOKENIZER_SHA256", hashlib.sha256(data).hexdigest()),
@@ -140,6 +141,28 @@ class ContextBudgetResolutionTests(unittest.IsolatedAsyncioTestCase):
                 fake.encoding_for_model.assert_not_called()
         finally:
             budget_module._active_tokenizer.set(previous)
+
+
+    async def test_tokenizer_file_revisions_do_not_retain_multiple_encodings(self):
+        data = b"YQ== 0\n"
+        fake = SimpleNamespace(Encoding=Mock(side_effect=lambda **kw: Mock()))
+        with (
+            patch.object(budget_module, "_tokenizer_cache", None),
+            patch.dict("os.environ", {"TIKTOKEN_CACHE_DIR": "/revision-fixture"}),
+            patch.dict("sys.modules", {"tiktoken": fake}),
+            patch.object(budget_module, "_TOKENIZER_SHA256", hashlib.sha256(data).hexdigest()),
+            patch.object(budget_module.Path, "read_bytes", return_value=data),
+        ):
+            for index in range(4):
+                stat = SimpleNamespace(st_mtime_ns=index, st_size=len(data))
+                with patch.object(budget_module.Path, "stat", return_value=stat):
+                    await budget_module.resolve_context_budget(provider())
+            self.assertEqual(fake.Encoding.call_count, 1)
+            reference = budget_module._active_tokenizer.get()
+            self.assertIsNotNone(reference())
+            budget_module.release_tokenizer()
+            await asyncio.sleep(0)  # Let the completed to_thread future release its result.
+            self.assertIsNone(reference())
 
 
 class ContextBudgetGuardTests(unittest.TestCase):
@@ -220,6 +243,26 @@ class ContextBudgetGuardTests(unittest.TestCase):
                 ]}
                 with self.assertRaises(budget_module.ContextBudgetExceeded):
                     budget_module.trim_context_to_budget(request, self.budget_for(target))
+
+    def test_long_history_estimates_each_item_once(self):
+        request = {"input": [{"role": "user", "content": str(i)} for i in range(128)]}
+        expected = {"input": request["input"][-1:]}
+        budget = self.budget_for(expected)
+        with patch.object(
+            budget_module, "estimate_text_tokens", wraps=budget_module.estimate_text_tokens
+        ) as count:
+            self.assertEqual(budget_module.trim_context_to_budget(request, budget), expected)
+        self.assertLess(count.call_count, 128 * 6)
+
+    def test_earliest_safe_turn_preserves_protected_messages_and_reused_ids(self):
+        user = {"role": "user", "content": "next"}
+        call = {"type": "function_call", "call_id": "repeat"}
+        output = {"type": "function_call_output", "call_id": "repeat"}
+        protected = {"role": "developer", "content": "keep"}
+        items = [user, call, output, protected, user, call, output, user, user]
+        budget = self.budget_for({"input": [protected, *items[4:]]})
+        result = budget_module.trim_context_to_budget({"input": items}, budget)
+        self.assertEqual(result["input"], [protected, user, user])
 
     def test_fitting_request_is_independent_and_empty_text_is_zero(self):
         self.assertEqual(budget_module.estimate_text_tokens(""), 0)

@@ -206,12 +206,12 @@ class _FakeStreamResponse:
     async def __aexit__(self, *_args):
         self.exited = True
 
-    async def aread(self):
-        return self._body
-
-    async def aiter_lines(self):
+    async def aiter_bytes(self):
+        if self._body:
+            yield self._body
+            return
         async for line in self._lines:
-            yield line
+            yield (line + "\n").encode()
 
 
 class _FakeAsyncClient:

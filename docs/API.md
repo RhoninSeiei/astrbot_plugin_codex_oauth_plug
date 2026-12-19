@@ -68,6 +68,8 @@ response = await provider.text_chat(
 
 ## 图片生成与参考图编辑
 
+每张本地参考图和转换后的 GIF 首帧上限为 20 MiB。单次请求中，所有参考图转换为 URL 后合计最多 64 MiB。图片响应每个 SSE 事件或 WebSocket 消息最多 64 MiB，单次响应最多 128 MiB、16,384 个事件。超限或缺少完成事件时请求失败，调用方应先核实结果再决定是否重试。
+
 ```python
 capabilities = getattr(provider, "capabilities", {})
 if not capabilities.get("image_generate"):

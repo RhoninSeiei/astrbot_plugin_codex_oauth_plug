@@ -12,6 +12,21 @@ class ServiceSharedStateTests(unittest.IsolatedAsyncioTestCase):
             "oauth_account_id": "account",
         }})
 
+    async def test_only_current_service_releases_the_tokenizer(self):
+        from oauth_plug_openai_codex import context_budget, service
+
+        old, current = self.make_service(), self.make_service()
+        entry = object()
+        with (
+            patch.object(service, "_SERVICE", current),
+            patch.object(context_budget, "_tokenizer_cache", entry),
+        ):
+            await old.close()
+            self.assertIs(context_budget._tokenizer_cache, entry)
+            await current.close()
+            await current.close()
+            self.assertIsNone(context_budget._tokenizer_cache)
+
     async def test_models_share_credentials_and_disconnect_invalidates_them(self):
         service = self.make_service()
         first = service.build_provider_config({"model": "gpt-6-astra"})

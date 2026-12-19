@@ -29,3 +29,5 @@ v0.6.0 的 `oauth_plug_openai_codex/rejected_tools.py` 参考 AstrBot 4.29.4 维
 本仓库提供组合版本的对应源代码。分发或修改本版本时，请遵循 LICENSE 中的源码提供、许可及版权声明保留要求。
 
 2026-11-07：上下文预算、源头用量快照及媒体用量处理参考 AstrBot 4.29.4 维护源码 `9cf53162661e5ac98edac59bade9d8a99dcc7cf7`。新增 `context_budget.py` 和 `provider_runtime_compat.py` 中相应改编实现遵循同一 AGPL-3.0 许可；独立插件无需安装该维护核心。
+
+v0.8.2 对 `openai_oauth_sse.py`、`provider.py` 和 `context_budget.py` 的改动包括单遍响应解析、大小限制、上下文裁剪和离线分词器回收。沿用原文件的版权及许可声明。

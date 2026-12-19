@@ -14,10 +14,15 @@ from oauth_plug_openai_codex import provider_runtime_compat as compat
 def fallback_compat():
     module = types.ModuleType("astrbot.core.provider.usage_recorder")
     name = "oauth_plug_openai_codex._usage_compat_without_core"
-    with patch.dict(sys.modules, {module.__name__: module}):
+    # A preloaded host can also retain the real submodule on its parent.
+    with (
+        patch.dict(sys.modules, {module.__name__: module}),
+        patch.object(sys.modules["astrbot.core.provider"], "usage_recorder", module, create=True),
+    ):
         spec = importlib.util.spec_from_file_location(name, Path(compat.__file__))
         isolated = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(isolated)
+    assert isolated.UsageAttemptLedger is isolated._FallbackUsageAttemptLedger
     return isolated
 
 

@@ -68,6 +68,10 @@ class OpenAICodexOAuthService:
         results = await asyncio.gather(
             *(p.terminate() for p in providers), return_exceptions=True
         )
+        if get_service() is None or get_service() is self:
+            from .context_budget import release_tokenizer
+
+            await asyncio.to_thread(release_tokenizer)
         failures = [result for result in results if isinstance(result, BaseException)]
         if failures:
             raise RuntimeError("部分 OAuth 提供商资源清理失败") from failures[0]

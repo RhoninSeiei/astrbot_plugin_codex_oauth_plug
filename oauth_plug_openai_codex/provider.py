@@ -27,7 +27,14 @@ from astrbot.core.provider.entities import LLMResponse, TokenUsage
 from .oauth import refresh_access_token
 from .openai_oauth_audio import OpenAIOAuthAudioMixin
 from .openai_oauth_shared_state import OpenAIOAuthSharedState
-from .openai_oauth_sse import iter_json_sse_events, iter_json_sse_text
+from .openai_oauth_sse import (
+    DEFAULT_MAX_EVENT_BYTES,
+    bounded_lines,
+    iter_json_sse_events,
+    iter_json_sse_text,
+    iter_response_events,
+    read_error_text,
+)
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
@@ -69,6 +76,9 @@ _oauth_401_retry_budget: ContextVar[_OAuth401RetryBudget | None] = ContextVar(
 IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES = 128 * 1024 * 1024
 IMAGE_WEBSOCKET_MAX_EVENTS = 16384
+MAX_REFERENCE_URL_BYTES = 64 * 1024 * 1024
+MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+_TERMINAL_EVENTS = {"response.completed", "response.error", "response.failed", "response.incomplete", "error"}
 OAUTH_IMAGE_MODEL_ALIASES = frozenset(
     {"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst",
      "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}
@@ -111,6 +121,57 @@ class OAuthPlugImageResult:
     raw: dict[str, Any] | None = None
     frame_count: int = 1
     is_animated: bool = False
+
+
+class _ResponseAccumulator:
+    """Retain only text and final output items needed if the terminal omits them."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.text_parts: list[str] = []
+        self.text_done: str | None = None
+        self.items: list[dict[str, Any]] = []
+        self.item_ids: set[str] = set()
+        self.completed: dict[str, Any] | None = None
+
+    def accept(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        response = event.get("response", event)
+        if isinstance(response, dict) and response.get("status") in ("failed", "incomplete", "cancelled"):
+            raise self.provider._backend_response_error(event)
+        if kind in ("error", "response.error", "response.failed", "response.incomplete"):
+            raise self.provider._backend_response_error(event)
+        if kind == "response.output_text.delta":
+            if self.text_done is None and event.get("delta"):
+                self.text_parts.append(str(event["delta"]))
+        elif kind == "response.output_text.done" and event.get("text") is not None:
+            self.text_done = str(event["text"])
+            self.text_parts.clear()
+        elif kind == "response.output_item.done":
+            item = event.get("item")
+            if isinstance(item, dict):
+                item_id = str(item.get("id") or "")
+                if not item_id or item_id not in self.item_ids:
+                    self.item_ids.add(item_id)
+                    self.items.append(item)
+        elif kind == "response.completed":
+            if not isinstance(event.get("response"), dict):
+                raise ValueError("Codex completed event has no response object")
+            if event["response"].get("status", "completed") != "completed":
+                raise ValueError("Unexpected Codex completion status")
+            self.completed = dict(event["response"])
+            self.completed.setdefault("status", "completed")
+
+    def finish(self) -> dict[str, Any]:
+        if self.completed is None:
+            raise ValueError("Codex backend response did not contain response.completed event")
+        if not self.completed.get("output") and self.items:
+            self.completed["output"] = self.items
+        if not self.completed.get("output_text"):
+            text = self.text_done if self.text_done is not None else "".join(self.text_parts)
+            if text:
+                self.completed["output_text"] = text
+        return self.completed
 
 
 class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial):
@@ -516,20 +577,51 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
     async def _request_backend_once(
         self,
         payload: dict[str, Any],
-    ) -> tuple[int, str, int]:
+    ) -> tuple[int, str | dict[str, Any], int]:
+        return await self._request_response_once(payload, timeout=None, image=False)
+
+    async def _request_response_once(
+        self, payload: dict[str, Any], *, timeout: float | None, image: bool
+    ) -> tuple[int, str | dict[str, Any], int]:
         self._sync_oauth_credentials_from_shared()
         headers = self._build_backend_headers()
         attempted_version = self._oauth_shared_state.version
+        async with self._open_oauth_http_client(follow_redirects=True, timeout=timeout) as client:
+            async with client.stream(
+                "POST", f"{self.base_url}/responses", headers=headers, json=payload,
+            ) as response:
+                status = response.status_code
+                if not 200 <= status < 300:
+                    return status, await read_error_text(response), attempted_version
 
-        async with self._open_oauth_http_client(follow_redirects=True) as client:
-            response = await client.post(
-                f"{self.base_url}/responses",
-                headers=headers,
-                json=payload,
-            )
-            raw_text = await response.aread()
-        text = raw_text.decode("utf-8", errors="replace")
-        return response.status_code, text, attempted_version
+                result = _ResponseAccumulator(self)
+                events = iter_response_events(
+                    response.aiter_bytes(),
+                    max_event_bytes=IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES,
+                    max_total_bytes=IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES if image else MAX_RESPONSE_BYTES,
+                )
+                try:
+                    async with aclosing(events):
+                        count = 0
+                        async for event in events:
+                            count += 1
+                            if image and count > IMAGE_WEBSOCKET_MAX_EVENTS:
+                                raise ValueError("Too many image events")
+                            kind = event.get("type")
+                            terminal = kind in _TERMINAL_EVENTS
+                            payload_data = event.get("response")
+                            self._observe_backend_usage(
+                                payload_data if isinstance(payload_data, dict) else event,
+                                response_id=event.get("response_id"),
+                                complete=terminal,
+                            )
+                            result.accept(event)
+                            if terminal:
+                                break
+                except ValueError:
+                    logger.warning("Codex backend SSE rejected 1 invalid event.")
+                    raise ValueError("Codex backend SSE event is invalid.") from None
+                return status, result.finish(), attempted_version
 
     async def _request_backend(self, payload: dict[str, Any]) -> dict[str, Any]:
         if getattr(self, "_oauth_media_closed", False):
@@ -553,7 +645,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
 
         if status_code < 200 or status_code >= 300:
             raise self._http_response_error(status_code, text)
-        return self._parse_backend_response(text)
+        return text if isinstance(text, dict) else self._parse_backend_response(text)
 
 
     @asynccontextmanager
@@ -604,8 +696,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                     json=payload,
                 ) as response:
                     if response.status_code == 401 and auth_retry_available:
-                        raw_body = await response.aread()
-                        text = raw_body.decode("utf-8", errors="replace")
+                        text = await read_error_text(response)
                         auth_error = self._http_response_error(
                             response.status_code, text
                         )
@@ -622,13 +713,16 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                         else:
                             raise auth_error
                     elif response.status_code < 200 or response.status_code >= 300:
-                        raw_body = await response.aread()
-                        text = raw_body.decode("utf-8", errors="replace")
+                        text = await read_error_text(response)
                         raise self._http_response_error(response.status_code, text)
                     else:
                         try:
                             async for event in iter_json_sse_events(
-                                response.aiter_lines()
+                                bounded_lines(
+                                    response.aiter_bytes(),
+                                    max_line_bytes=DEFAULT_MAX_EVENT_BYTES + 9,
+                                    max_total_bytes=MAX_RESPONSE_BYTES,
+                                )
                             ):
                                 event_payload = event.get("response")
                                 event_payload = (
@@ -673,52 +767,8 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         self,
         payload: dict[str, Any],
         request_timeout: float | None = None,
-    ) -> tuple[int, str, int]:
-        self._sync_oauth_credentials_from_shared()
-        headers = self._build_backend_headers()
-        attempted_version = self._oauth_shared_state.version
-
-        text_parts: list[str] = []
-        async with self._open_oauth_http_client(
-            follow_redirects=True,
-            timeout=request_timeout,
-        ) as client:
-            async with client.stream(
-                "POST", f"{self.base_url}/responses", headers=headers, json=payload,
-            ) as response:
-                if response.status_code < 200 or response.status_code >= 300:
-                    text_parts.append((await response.aread()).decode("utf-8", errors="replace"))
-                else:
-                    async def captured_lines():
-                        total_bytes = 0
-                        async for line in response.aiter_lines():
-                            total_bytes += len(line.encode("utf-8")) + 1
-                            if total_bytes > IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES:
-                                raise ValueError("Codex image response exceeds size limit")
-                            text_parts.append(line)
-                            yield line
-
-                    try:
-                        async with aclosing(iter_json_sse_events(
-                            captured_lines(), max_event_bytes=IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES,
-                        )) as events:
-                            async for event in events:
-                                event_payload = event.get("response")
-                                event_payload = event_payload if isinstance(event_payload, dict) else event
-                                self._observe_backend_usage(
-                                    event_payload, response_id=event.get("response_id"),
-                                    complete=event.get("type") in {"response.completed", "response.failed", "response.incomplete", "response.error", "error"},
-                                )
-                                if event.get("type") in {
-                                    "response.completed", "response.error", "response.failed",
-                                    "response.incomplete", "error",
-                                }:
-                                    break
-                    except ValueError:
-                        logger.warning("Codex image SSE rejected 1 invalid event.")
-                        raise ValueError("Codex image SSE event is invalid.") from None
-
-        return response.status_code, "\n".join(text_parts), attempted_version
+    ) -> tuple[int, str | dict[str, Any], int]:
+        return await self._request_response_once(payload, timeout=request_timeout, image=True)
 
     async def _request_image_backend(
         self,
@@ -752,7 +802,7 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
 
         if status_code < 200 or status_code >= 300:
             raise self._http_response_error(status_code, text)
-        return self._parse_backend_response(text)
+        return text if isinstance(text, dict) else self._parse_backend_response(text)
 
     async def _request_image_backend_websocket(
         self,
@@ -834,28 +884,30 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                             await websocket.send_json(
                                 {"type": "response.create", **request}
                             )
-                            lines: list[str] = []
+                            result = _ResponseAccumulator(self)
+                            event_count = 0
                             received_bytes = 0
                             async for message in websocket:
                                 if message.type != aiohttp.WSMsgType.TEXT:
                                     raise OpenAIOAuthImageStreamError("outcome_unknown")
-                                received_bytes += len(message.data.encode("utf-8"))
+                                event_count += 1
+                                size = len(message.data) if message.data.isascii() else len(message.data.encode("utf-8"))
+                                received_bytes += size
                                 if (
-                                    received_bytes
-                                    > IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES
-                                    or len(lines) >= IMAGE_WEBSOCKET_MAX_EVENTS
+                                    size > IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES
+                                    or received_bytes > IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES
+                                    or event_count > IMAGE_WEBSOCKET_MAX_EVENTS
                                 ):
                                     raise OpenAIOAuthImageStreamError("outcome_unknown")
                                 event = json.loads(message.data)
                                 if not isinstance(event, dict):
                                     raise OpenAIOAuthImageStreamError("outcome_unknown")
-                                lines.append("data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")))
                                 event_type = event.get("type")
                                 event_payload = event.get("response")
                                 self._observe_backend_usage(
                                     event_payload if isinstance(event_payload, dict) else event,
                                     response_id=event.get("response_id"),
-                                    complete=event_type in {"response.completed", "response.failed", "response.incomplete", "response.error", "error"},
+                                    complete=event_type in _TERMINAL_EVENTS,
                                 )
                                 if event_type in {
                                     "error",
@@ -880,10 +932,9 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                                         if usage is not None:
                                             setattr(error, "_astrbot_token_usage", usage)
                                     raise error
+                                result.accept(event)
                                 if event_type == "response.completed":
-                                    return self._parse_backend_response(
-                                        "\n\n".join(lines)
-                                    )
+                                    return result.finish()
                             raise OpenAIOAuthImageStreamError("outcome_unknown")
                     except aiohttp.WSServerHandshakeError as error:
                         if error.status == 401 and auth_attempt == 0:
@@ -994,77 +1045,20 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
         return f"Codex backend request failed: status={status_code}, reason={summary}"
 
     def _parse_backend_response(self, text: str) -> dict[str, Any]:
-        completed_response: dict[str, Any] | None = None
-        error_payload: dict[str, Any] | None = None
-        output_text_parts: list[str] = []
-        output_text_done: str | None = None
-        output_items: list[dict[str, Any]] = []
-        output_item_ids: set[str] = set()
+        result = _ResponseAccumulator(self)
         stripped = text.lstrip("\ufeff").strip()
         if stripped.startswith("{"):
             try:
                 data = json.loads(stripped)
             except ValueError:
                 raise ValueError("Codex backend response contains invalid JSON") from None
-            events = [data]
+            result.accept(data)
+            if result.completed is None:
+                return data
         else:
-            events = self._buffered_sse_events(text)
-        for event in events:
-            response = event.get("response", event)
-            if isinstance(response, dict):
-                status = response.get("status")
-                if status in ("failed", "incomplete", "cancelled"):
-                    raise self._backend_response_error(event)
-            event_type = event.get("type")
-            if event_type in {
-                "error",
-                "response.error",
-                "response.failed",
-                "response.incomplete",
-            }:
-                error_payload = event
-            elif event_type == "response.output_text.delta":
-                delta = event.get("delta")
-                if delta:
-                    output_text_parts.append(str(delta))
-            elif event_type == "response.output_text.done":
-                text_value = event.get("text")
-                if text_value is not None:
-                    output_text_done = str(text_value)
-            elif event_type == "response.output_item.done":
-                item = event.get("item")
-                if isinstance(item, dict):
-                    item_id = str(item.get("id") or "")
-                    dedupe_key = item_id or f"index:{len(output_items)}"
-                    if dedupe_key not in output_item_ids:
-                        output_item_ids.add(dedupe_key)
-                        output_items.append(item)
-            if event_type == "response.completed":
-                response = event.get("response")
-                if isinstance(response, dict):
-                    completed_response = response
-                else:
-                    raise ValueError("Codex completed event has no response object")
-                completed_response = dict(completed_response)
-                completed_response.setdefault("status", "completed")
-        merged_output_text = (
-            output_text_done
-            if output_text_done is not None
-            else "".join(output_text_parts)
-        )
-        if error_payload:
-            raise self._backend_response_error(error_payload)
-        if completed_response is not None:
-            if not completed_response.get("output") and output_items:
-                completed_response["output"] = output_items
-            if merged_output_text and not completed_response.get("output_text"):
-                completed_response["output_text"] = merged_output_text
-            return completed_response
-        if stripped.startswith("{") and isinstance(data, dict):
-            return data
-        raise Exception(
-            "Codex backend response did not contain response.completed event"
-        )
+            for event in self._buffered_sse_events(text):
+                result.accept(event)
+        return result.finish()
 
     def _convert_message_content(self, raw_content: Any) -> str | list[dict[str, Any]]:
         if isinstance(raw_content, str):
@@ -2365,11 +2359,9 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
             instructions = str(prompt or "").strip()
             if not instructions:
                 raise ValueError("图片生成提示词不能为空。")
-            references = [
-                await asyncio.to_thread(reference_image_url, image, gif_input_mode=gif_input_mode)
-                for image in references
-            ]
-            image_input = self._build_image_generation_input(instructions, references)
+            image_input = await self._build_image_generation_input(
+                instructions, references, gif_input_mode=gif_input_mode
+            )
             image_action = (action or ("edit" if references else "generate")).strip()
             if not image_action:
                 image_action = "edit" if references else "generate"
@@ -2483,16 +2475,23 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
             )
         return results
 
-    def _build_image_generation_input(
+    async def _build_image_generation_input(
         self,
         prompt: str,
         reference_images: list[str],
+        *,
+        gif_input_mode: str,
     ) -> list[dict[str, Any]]:
-        image_parts = [
-            self._reference_image_to_input_part(image)
-            for image in reference_images
-            if str(image or "").strip()
-        ]
+        image_parts = []
+        total_bytes = 0
+        for image in reference_images:
+            url = await asyncio.to_thread(
+                reference_image_url, image, gif_input_mode=gif_input_mode
+            )
+            total_bytes += len(url) if url.isascii() else len(url.encode("utf-8"))
+            if total_bytes > MAX_REFERENCE_URL_BYTES:
+                raise ValueError("Combined image references exceed size limit")
+            image_parts.append({"type": "input_image", "image_url": url})
         return [
             {
                 "type": "message",
@@ -2506,15 +2505,6 @@ class ProviderOAuthPlugOpenAICodex(OpenAIOAuthAudioMixin, ProviderOpenAIOfficial
                 ],
             }
         ]
-
-    def _reference_image_to_input_part(self, image: str) -> dict[str, str]:
-        return {
-            "type": "input_image",
-            "image_url": self._reference_image_to_image_url(image),
-        }
-
-    def _reference_image_to_image_url(self, image: str) -> str:
-        return reference_image_url(image)
 
     async def _extract_generated_images(
         self,

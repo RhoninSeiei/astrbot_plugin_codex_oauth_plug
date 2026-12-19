@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import unittest
@@ -155,3 +156,141 @@ class ImageSSEFollowupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception._astrbot_token_usage.output, 2)
         self.assertEqual(provider._record_provider_stat.call_args.kwargs["usage"].output, 2)
         self.assertTrue(socket.closed and session.closed)
+
+    async def test_http_event_limit_and_missing_terminal_do_not_return_partial_results(self):
+        from oauth_plug_openai_codex import provider as module
+
+        provider = self.provider()
+        item = frame({"type": "response.output_item.done", "item": {"result": "AAAA"}})
+        done = frame({"type": "response.completed", "response": {"output": []}})
+        for body in (item, item + item + done):
+            with self.subTest(size=len(body)), patch.object(module, "IMAGE_WEBSOCKET_MAX_EVENTS", 2):
+                stream = EventStream(body)
+                self.install_http(provider, lambda request: httpx.Response(200, stream=stream))
+                with self.assertRaises(Exception):
+                    await provider._request_image_backend({})
+                self.assertTrue(stream.closed)
+
+    async def test_http_rejects_unterminated_oversized_line_before_next_chunk(self):
+        from oauth_plug_openai_codex import provider as module
+
+        provider = self.provider()
+        stream = EventStream("data: " + "x" * 200, forbid_late_read=True)
+        self.install_http(provider, lambda request: httpx.Response(200, stream=stream))
+        with patch.object(module, "IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES", 64):
+            with self.assertRaises(ValueError):
+                await provider._request_image_backend({})
+        self.assertTrue(stream.closed)
+
+    async def test_http_oversized_error_preserves_status_and_stops_reading(self):
+        provider = self.provider()
+        stream = EventStream("x" * (1024 * 1024 + 1), forbid_late_read=True)
+        self.install_http(provider, lambda request: httpx.Response(429, stream=stream))
+        with self.assertRaisesRegex(Exception, "status=429"):
+            await provider._request_image_backend({})
+        self.assertTrue(stream.closed)
+
+    async def test_http_does_not_reparse_the_transcript(self):
+        provider = self.provider()
+        body = frame({"type": "response.output_item.done", "item": {"id": "image"}})
+        body += frame({"type": "response.completed", "response": {"output": []}})
+        self.install_http(provider, lambda request: httpx.Response(200, stream=EventStream(body)))
+        with patch("oauth_plug_openai_codex.provider.iter_json_sse_text", side_effect=AssertionError):
+            response = await provider._request_image_backend({})
+        self.assertEqual(response["output"], [{"id": "image"}])
+
+    async def test_split_crlf_counts_every_byte_and_preserves_utf8(self):
+        from oauth_plug_openai_codex.openai_oauth_sse import bounded_lines
+
+        data = "中文\r\n\r\nx\n".encode()
+
+        async def chunks():
+            for byte in data:
+                yield bytes([byte])
+
+        lines = bounded_lines(chunks(), max_line_bytes=6, max_total_bytes=len(data))
+        self.assertEqual([line async for line in lines], ["中文", "", "x"])
+        with self.assertRaises(ValueError):
+            async for _ in bounded_lines(chunks(), max_line_bytes=6, max_total_bytes=len(data) - 1):
+                pass
+
+    async def test_nonterminal_json_status_does_not_deliver_an_image(self):
+        provider = self.provider()
+        body = json.dumps({"status": "in_progress", "output": [{"result": "AAAA"}]}, indent=2)
+        stream = EventStream(body)
+        self.install_http(provider, lambda request: httpx.Response(200, stream=stream))
+        with self.assertRaises(ValueError):
+            await provider._request_image_backend({})
+        self.assertTrue(stream.closed)
+
+    async def test_cancelled_http_releases_stream_after_partial_usage(self):
+        ready = asyncio.Event()
+
+        class WaitingStream(EventStream):
+            async def __aiter__(self):
+                yield self.body.encode()
+                ready.set()
+                await asyncio.Event().wait()
+
+        provider = self.provider()
+        stream = WaitingStream(frame({"type": "response.in_progress", "response": {
+            "usage": {"input_tokens": 4, "output_tokens": 1}
+        }}))
+        self.install_http(provider, lambda request: httpx.Response(200, stream=stream))
+        task = asyncio.create_task(provider.generate_image("synthetic"))
+        await asyncio.wait_for(ready.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(stream.closed)
+        provider._record_provider_stat.assert_awaited_once()
+        self.assertEqual(provider._record_provider_stat.call_args.kwargs["usage"].input_other, 4)
+
+    async def test_reference_budget_checks_once_per_image_and_stops_early(self):
+        from oauth_plug_openai_codex import provider as module
+
+        provider = self.provider()
+        with (
+            patch.object(module, "reference_image_url", return_value="abcd") as convert,
+            patch.object(module, "MAX_REFERENCE_URL_BYTES", 7),
+            self.assertRaises(ValueError),
+        ):
+            await provider._build_image_generation_input("prompt", ["a", "b", "c"], gif_input_mode="reject")
+        self.assertEqual(convert.call_count, 2)
+
+    async def test_websocket_limits_preserve_observed_usage_and_do_not_resubmit(self):
+        from oauth_plug_openai_codex import provider as module
+
+        initial = {"type": "response.in_progress", "response": {"usage": {"input_tokens": 4}}}
+        preview = {"type": "response.image_generation_call.partial_image", "partial_image_b64": "X" * 256}
+        for name in ("IMAGE_WEBSOCKET_MAX_MESSAGE_BYTES", "IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES"):
+            provider = self.provider()
+            socket = websocket_helpers.Socket([initial, preview, *websocket_helpers.image_events()])
+            session = websocket_helpers.Session(socket)
+            with (
+                self.subTest(limit=name),
+                patch.dict(sys.modules, {"aiohttp": websocket_helpers.FakeAiohttp([session])}),
+                patch.object(module, name, 180),
+            ):
+                with self.assertRaises(Exception) as caught:
+                    await provider.generate_image("synthetic", transport="websocket")
+                self.assertEqual(caught.exception.reason_code, "outcome_unknown")
+                self.assertEqual(len(socket.sent), 1)
+                self.assertTrue(socket.closed and session.closed)
+                provider._record_provider_stat.assert_awaited_once()
+                self.assertEqual(provider._record_provider_stat.call_args.kwargs["usage"].input_other, 4)
+
+    async def test_http_total_byte_limit_preserves_known_usage(self):
+        from oauth_plug_openai_codex import provider as module
+
+        initial = frame({"type": "response.in_progress", "response": {"usage": {"input_tokens": 3}}})
+        body = initial + frame({"type": "response.completed", "response": {"output": []}})
+        stream = EventStream(body, forbid_late_read=True)
+        provider = self.provider()
+        self.install_http(provider, lambda request: httpx.Response(200, stream=stream))
+        with patch.object(module, "IMAGE_WEBSOCKET_MAX_TRANSCRIPT_BYTES", len(initial) + 2):
+            with self.assertRaises(ValueError):
+                await provider.generate_image("synthetic")
+        self.assertTrue(stream.closed)
+        provider._record_provider_stat.assert_awaited_once()
+        self.assertEqual(provider._record_provider_stat.call_args.kwargs["usage"].input_other, 3)
